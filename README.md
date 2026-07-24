@@ -18,11 +18,11 @@ It provides:
 The colors and glyphs intentionally match `/etc/nixos/oh-my-posh.json` as it
 existed when this project was created.
 
-## Git latency model
+## Git latency and process model
 
-All shells connect to one per-user daemon over a mode-0600 Unix socket. The
-daemon permits exactly one `git status` child process at a time; requests for
-other repositories are de-duplicated and queued.
+There is no daemon, socket, systemd service, or disk cache. Each Zsh stores its
+last Git result as an opaque shell variable and starts a lazy renderer when it
+needs a prompt.
 
 For each prompt, the renderer first requests current Git state:
 
@@ -30,14 +30,18 @@ For each prompt, the renderer first requests current Git state:
 2. At 250 ms, the prompt is displayed using the last cached state (or no Git
    pill if that repository has never completed a check).
 3. The original check continues in the background. When it completes, the
-   daemon notifies the active ZLE and the prompt is redrawn in place.
-4. A 30-second hard ceiling kills a genuinely stuck Git process group and lets
-   the next queued repository proceed.
+   renderer notifies the active ZLE, redraws the prompt in place, and exits.
+4. A fast renderer exits as soon as its initial prompt is delivered. Therefore
+   there is no long-running process associated with an idle shell.
+5. A 30-second hard ceiling kills a genuinely stuck Git process group.
 
-The cache is also saved under `$XDG_CACHE_HOME/jafoprompt`, so the most recent
-state survives daemon and login restarts. No network fetch is performed;
-ahead/behind is calculated against the locally recorded upstream ref, just as
-`git status --branch` reports it.
+While a slow check is active, subsequent prompts reuse the same worker and do
+not start more Git processes. Requests for different repositories are
+coalesced to the latest one. Consequently, one shell can have at most one Git
+child, while separate shells remain independent. Closing the shell cancels and
+reaps its active check. No network fetch is performed; ahead/behind is
+calculated against the locally recorded upstream ref, just as `git status
+--branch` reports it.
 
 ## Nix flake and Home Manager
 
@@ -63,10 +67,8 @@ imports = [
 programs.jafoprompt.enable = true;
 ```
 
-The module installs the package, sources its Zsh integration, and starts the
-shared Git worker as a systemd user service. The shell can also auto-start the
-daemon, so `programs.jafoprompt.enableDaemon = false` is supported for systems
-without a user systemd session.
+The module installs the package and sources its Zsh integration. Workers are
+started and retired automatically by that integration.
 
 When replacing the current setup, remove the Zsh `oh-my-posh init` expression
 and the adjacent `_osc133_preexec`/`_osc133_precmd` block from
@@ -101,3 +103,29 @@ source /home/sean/aix/jafoprompt/shell/jafoprompt.zsh
 
 A Nerd Font must be selected in the terminal for the pill caps and Git branch
 glyph to display correctly.
+
+### Exercising the slow-Git path
+
+An isolated wrapper can delay Git without changing the system installation:
+
+```zsh
+nix build
+slow_root=$(mktemp -d)
+real_git=$(command -v git)
+mkdir -p "$slow_root/bin"
+cat >"$slow_root/bin/git" <<EOF
+#!/bin/sh
+sleep 5
+exec "$real_git" "\$@"
+EOF
+chmod +x "$slow_root/bin/git"
+
+env PATH="$slow_root/bin:$PATH" \
+  JAFOPROMPT_BIN="$PWD/result/bin/jafoprompt" \
+  zsh -df
+```
+
+Source `shell/jafoprompt.zsh` inside that Zsh. The first Git result arrives
+after five seconds. On later prompts, cached state appears at 250 ms and is
+replaced after five seconds. `touch .jfp-slow-test` and then remove it to make
+the delayed dirty-state redraw obvious. After exiting, remove `$slow_root`.

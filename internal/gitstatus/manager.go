@@ -2,23 +2,25 @@ package gitstatus
 
 import (
 	"context"
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"sync"
 	"time"
 )
 
 type Runner func(context.Context, string) (Status, error)
 
+// Update reports the completion of a Git check. Failed checks are also
+// reported so a lazy worker knows it can exit instead of lingering forever.
 type Update struct {
-	Repo   string
-	Status Status
+	Repo    string
+	Status  Status
+	Success bool
 }
 
 type Job struct {
-	Repo string
-	done chan struct{}
+	Repo    string
+	Started time.Time
+	done    chan struct{}
+	cancel  context.CancelFunc
 
 	mu      sync.RWMutex
 	success bool
@@ -32,59 +34,67 @@ func (j *Job) Success() bool {
 	return j.success
 }
 
-// Manager serializes every Git check. Requests for other repositories are
-// de-duplicated in a FIFO rather than starting more child processes.
+// Manager belongs to one transient shell worker. It permits one Git child and
+// remembers only the latest different repository requested while that child is
+// active. Repeated prompts therefore cannot accumulate Git processes or a long
+// queue of obsolete checks.
 type Manager struct {
 	mu        sync.Mutex
 	runner    Runner
 	hardLimit time.Duration
-	cachePath string
 	cache     map[string]Status
 	active    *Job
-	queue     []string
-	queued    map[string]bool
+	pending   string
+	closed    bool
 	subs      map[int]chan Update
 	nextSubID int
 }
 
-func NewManager(cachePath string, hardLimit time.Duration, runner Runner) *Manager {
+func NewManager(hardLimit time.Duration, runner Runner) *Manager {
 	if runner == nil {
 		runner = Run
 	}
-	m := &Manager{
+	return &Manager{
 		runner:    runner,
 		hardLimit: hardLimit,
-		cachePath: cachePath,
 		cache:     make(map[string]Status),
-		queued:    make(map[string]bool),
 		subs:      make(map[int]chan Update),
 	}
-	m.load()
-	return m
 }
 
 // Request returns the repository cache and the job capable of refreshing it.
-// A nil job means another repository currently owns the one worker slot.
-func (m *Manager) Request(cwd string) (repo string, cached Status, hasCache bool, job *Job) {
+// started is true only when this request launched the job, which is the only
+// case where the caller should spend its 250 ms foreground budget waiting.
+func (m *Manager) Request(cwd string) (repo string, cached Status, hasCache bool, job *Job, started bool) {
 	repo, ok := DiscoverRepo(cwd)
 	if !ok {
-		return "", Status{}, false, nil
+		m.mu.Lock()
+		// A non-repository is also a latest-interest decision: discard an
+		// obsolete queued repository, but let the one active check finish.
+		m.pending = ""
+		m.mu.Unlock()
+		return "", Status{}, false, nil, false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cached, hasCache = m.cache[repo]
+	if m.closed {
+		return repo, cached, hasCache, nil, false
+	}
 	switch {
 	case m.active == nil:
 		job = m.startLocked(repo)
+		started = true
 	case m.active.Repo == repo:
+		// The latest prompt is interested in the active repository again, so
+		// any older pending repository is obsolete.
+		m.pending = ""
 		job = m.active
 	default:
-		if !m.queued[repo] {
-			m.queued[repo] = true
-			m.queue = append(m.queue, repo)
-		}
+		// Coalesce every different-repository request to the latest one.
+		m.pending = repo
 	}
-	return repo, cached, hasCache, job
+	return repo, cached, hasCache, job, started
 }
 
 func (m *Manager) Cached(repo string) (Status, bool) {
@@ -92,6 +102,12 @@ func (m *Manager) Cached(repo string) (Status, bool) {
 	defer m.mu.Unlock()
 	s, ok := m.cache[repo]
 	return s, ok
+}
+
+func (m *Manager) Idle() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.active == nil && m.pending == ""
 }
 
 func (m *Manager) Subscribe() (<-chan Update, func()) {
@@ -109,16 +125,16 @@ func (m *Manager) Subscribe() (<-chan Update, func()) {
 }
 
 func (m *Manager) startLocked(repo string) *Job {
-	job := &Job{Repo: repo, done: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), m.hardLimit)
+	job := &Job{Repo: repo, Started: time.Now(), done: make(chan struct{}), cancel: cancel}
 	m.active = job
-	go m.run(job)
+	go m.run(ctx, job)
 	return job
 }
 
-func (m *Manager) run(job *Job) {
-	ctx, cancel := context.WithTimeout(context.Background(), m.hardLimit)
+func (m *Manager) run(ctx context.Context, job *Job) {
 	status, err := m.runner(ctx, job.Repo)
-	cancel()
+	job.cancel()
 
 	job.mu.Lock()
 	job.success = err == nil
@@ -129,63 +145,38 @@ func (m *Manager) run(job *Job) {
 		m.cache[job.Repo] = status
 	}
 	close(job.done)
-	m.active = nil
-
-	var subscribers []chan Update
-	if err == nil {
-		for _, ch := range m.subs {
-			subscribers = append(subscribers, ch)
-		}
+	if m.active == job {
+		m.active = nil
 	}
-	if len(m.queue) > 0 {
-		next := m.queue[0]
-		m.queue = m.queue[1:]
-		delete(m.queued, next)
+	if !m.closed && m.pending != "" {
+		next := m.pending
+		m.pending = ""
 		m.startLocked(next)
 	}
+	subscribers := make([]chan Update, 0, len(m.subs))
+	for _, ch := range m.subs {
+		subscribers = append(subscribers, ch)
+	}
 	m.mu.Unlock()
 
-	if err == nil {
-		m.save()
-		update := Update{Repo: job.Repo, Status: status}
-		for _, ch := range subscribers {
-			select {
-			case ch <- update:
-			default:
-			}
+	update := Update{Repo: job.Repo, Status: status, Success: err == nil}
+	for _, ch := range subscribers {
+		select {
+		case ch <- update:
+		default:
 		}
 	}
 }
 
-func (m *Manager) load() {
-	if m.cachePath == "" {
-		return
-	}
-	data, err := os.ReadFile(m.cachePath)
-	if err != nil {
-		return
-	}
-	_ = json.Unmarshal(data, &m.cache)
-	if m.cache == nil {
-		m.cache = make(map[string]Status)
-	}
-}
-
-func (m *Manager) save() {
-	if m.cachePath == "" {
-		return
-	}
+// Close cancels and reaps the one possible child before its worker exits.
+func (m *Manager) Close() {
 	m.mu.Lock()
-	data, err := json.Marshal(m.cache)
+	m.closed = true
+	m.pending = ""
+	job := m.active
 	m.mu.Unlock()
-	if err != nil {
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(m.cachePath), 0o700); err != nil {
-		return
-	}
-	tmp := m.cachePath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err == nil {
-		_ = os.Rename(tmp, m.cachePath)
+	if job != nil {
+		job.cancel()
+		<-job.done
 	}
 }

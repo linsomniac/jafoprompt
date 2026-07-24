@@ -12,6 +12,7 @@ fi
 typeset -gi _jfp_fd_in=-1 _jfp_fd_out=-1 _jfp_pid=0 _jfp_cycle=0
 typeset -gi _jfp_status=0 _jfp_duration_ms=-1 _jfp_accepting=0
 typeset -g _jfp_start_ms='' _jfp_primary_prompt='' _jfp_transient_prompt=''
+typeset -g _jfp_git_cache=''
 
 export ZLE_RPROMPT_INDENT=0
 setopt PROMPT_PERCENT
@@ -75,6 +76,7 @@ function _jfp_send_render() {
   json+=',"status":'$_jfp_status
   json+=',"duration_ms":'$_jfp_duration_ms
   json+=',"columns":'${COLUMNS:-0}
+  json+=',"git_cache":"'$_jfp_git_cache'"'
   json+='}'
   print -r -u $_jfp_fd_in -- "$json" 2>/dev/null
 }
@@ -95,6 +97,13 @@ function _jfp_apply_record() {
   local kind=${payload[1]}
   payload=${payload[2,-1]}
   case $kind in
+    C) _jfp_git_cache=$payload ;;
+    E)
+      # A fast check sends this with its initial prompt. A slow worker sends
+      # it after the asynchronous refresh. Closing the pipes lets the lazy
+      # per-shell worker exit; the opaque Git cache remains in this shell.
+      _jfp_stop
+      ;;
     P)
       _jfp_apply_primary "$payload"
       if (( redraw && !_jfp_accepting )); then

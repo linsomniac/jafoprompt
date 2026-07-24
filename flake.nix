@@ -13,7 +13,7 @@
         let pkgs = nixpkgs.legacyPackages.${system}; in {
           default = pkgs.buildGoModule {
             pname = "jafoprompt";
-            version = "0.1.0";
+            version = "0.2.0";
             src = ./.;
             vendorHash = null;
 

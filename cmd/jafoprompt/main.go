@@ -2,20 +2,15 @@ package main
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net"
 	"os"
-	"os/exec"
-	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
-	"syscall"
 	"time"
 
 	"github.com/linsomniac/jafoprompt/internal/gitstatus"
@@ -23,7 +18,11 @@ import (
 	"github.com/linsomniac/jafoprompt/internal/protocol"
 )
 
-const version = "0.1.0"
+const (
+	version        = "0.2.0"
+	gitWaitLimit   = 250 * time.Millisecond
+	gitHardTimeout = 30 * time.Second
+)
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -37,8 +36,6 @@ func run(args []string) error {
 		return usageError()
 	}
 	switch args[0] {
-	case "daemon":
-		return runDaemon(args[1:])
 	case "serve":
 		return runServe()
 	case "version", "--version", "-v":
@@ -58,235 +55,50 @@ func usageError() error {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: jafoprompt <serve|daemon|version>")
-}
-
-func runtimePaths() (socket, lock, cache string, err error) {
-	runtimeBase := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeBase == "" {
-		runtimeBase, err = os.UserCacheDir()
-		if err != nil {
-			return "", "", "", err
-		}
-		runtimeBase = filepath.Join(runtimeBase, "jafoprompt", "run")
-	} else {
-		runtimeBase = filepath.Join(runtimeBase, "jafoprompt")
-	}
-	if err := os.MkdirAll(runtimeBase, 0o700); err != nil {
-		return "", "", "", err
-	}
-	_ = os.Chmod(runtimeBase, 0o700)
-	cacheBase, err := os.UserCacheDir()
-	if err != nil {
-		return "", "", "", err
-	}
-	return filepath.Join(runtimeBase, "git.sock"), filepath.Join(runtimeBase, "daemon.lock"),
-		filepath.Join(cacheBase, "jafoprompt", "git-status.json"), nil
-}
-
-func runDaemon(args []string) error {
-	flags := flag.NewFlagSet("daemon", flag.ContinueOnError)
-	hardTimeout := flags.Duration("git-hard-timeout", 30*time.Second, "kill a Git check after this long")
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	socketPath, lockPath, cachePath, err := runtimePaths()
-	if err != nil {
-		return err
-	}
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return nil // the per-user daemon already owns the worker slot
-	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
-
-	if conn, dialErr := net.DialTimeout("unix", socketPath, 20*time.Millisecond); dialErr == nil {
-		_ = conn.Close()
-		return nil
-	}
-	_ = os.Remove(socketPath)
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-	defer os.Remove(socketPath)
-	if err := os.Chmod(socketPath, 0o600); err != nil {
-		return err
-	}
-
-	manager := gitstatus.NewManager(cachePath, *hardTimeout, nil)
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-stop
-		_ = listener.Close()
-	}()
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			return err
-		}
-		go handleDaemonClient(conn, manager)
-	}
-}
-
-type lockedEncoder struct {
-	mu  sync.Mutex
-	enc *json.Encoder
-}
-
-func (e *lockedEncoder) encode(v any) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.enc.Encode(v)
-}
-
-func handleDaemonClient(conn net.Conn, manager *gitstatus.Manager) {
-	defer conn.Close()
-	updates, unsubscribe := manager.Subscribe()
-	defer unsubscribe()
-	clientDone := make(chan struct{})
-	defer close(clientDone)
-	encoder := &lockedEncoder{enc: json.NewEncoder(conn)}
-
-	var watchMu sync.RWMutex
-	var watchedRepo string
-	var generation uint64
-	go func() {
-		for {
-			var update gitstatus.Update
-			select {
-			case update = <-updates:
-			case <-clientDone:
-				return
-			}
-			watchMu.RLock()
-			matches := update.Repo == watchedRepo
-			gen := generation
-			watchMu.RUnlock()
-			if matches {
-				state := update.Status
-				_ = encoder.encode(protocol.GitResponse{Type: "git", Generation: gen, Repo: update.Repo, Status: &state})
-			}
-		}
-	}()
-
-	decoder := json.NewDecoder(conn)
-	for {
-		var request protocol.GitRequest
-		if err := decoder.Decode(&request); err != nil {
-			return
-		}
-		if request.Type != "watch" {
-			continue
-		}
-		repo, cached, hasCache, job := manager.Request(request.CWD)
-		watchMu.Lock()
-		watchedRepo, generation = repo, request.Generation
-		watchMu.Unlock()
-
-		fresh := false
-		if job != nil {
-			timer := time.NewTimer(250 * time.Millisecond)
-			select {
-			case <-job.Done():
-				fresh = job.Success()
-			case <-timer.C:
-			}
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-		}
-		if repo != "" {
-			cached, hasCache = manager.Cached(repo)
-		}
-		var state *gitstatus.Status
-		if hasCache {
-			copy := cached
-			state = &copy
-		}
-		if err := encoder.encode(protocol.GitResponse{
-			Type: "git", Generation: request.Generation, Repo: repo, Status: state,
-			Stale: !fresh && repo != "", Initial: true,
-		}); err != nil {
-			return
-		}
-	}
-}
-
-func ensureDaemon() (net.Conn, error) {
-	socketPath, _, _, err := runtimePaths()
-	if err != nil {
-		return nil, err
-	}
-	if conn, err := net.DialTimeout("unix", socketPath, 50*time.Millisecond); err == nil {
-		return conn, nil
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		return nil, err
-	}
-	cmd := exec.Command(executable, "daemon")
-	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	_ = cmd.Process.Release()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if conn, err := net.DialTimeout("unix", socketPath, 50*time.Millisecond); err == nil {
-			return conn, nil
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	return nil, errors.New("Git status daemon did not start")
-}
-
-type gitConnection struct {
-	conn      net.Conn
-	encoder   *json.Encoder
-	responses chan protocol.GitResponse
-}
-
-func connectGit() (*gitConnection, error) {
-	conn, err := ensureDaemon()
-	if err != nil {
-		return nil, err
-	}
-	g := &gitConnection{conn: conn, encoder: json.NewEncoder(conn), responses: make(chan protocol.GitResponse, 16)}
-	go func() {
-		defer close(g.responses)
-		decoder := json.NewDecoder(conn)
-		for {
-			var response protocol.GitResponse
-			if err := decoder.Decode(&response); err != nil {
-				return
-			}
-			g.responses <- response
-		}
-	}()
-	return g, nil
+	fmt.Fprintln(w, "usage: jafoprompt <serve|version>")
 }
 
 func runServe() error {
+	return serve(os.Stdin, os.Stdout, gitHardTimeout, nil)
+}
+
+type gitCache struct {
+	Repo   string           `json:"repo"`
+	Status gitstatus.Status `json:"status"`
+}
+
+func encodeGitCache(repo string, status gitstatus.Status) string {
+	data, err := json.Marshal(gitCache{Repo: repo, Status: status})
+	if err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+func decodeGitCache(token, repo string) (*gitstatus.Status, bool) {
+	if token == "" || repo == "" {
+		return nil, false
+	}
+	data, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return nil, false
+	}
+	var cached gitCache
+	if err := json.Unmarshal(data, &cached); err != nil || cached.Repo != repo {
+		return nil, false
+	}
+	return &cached.Status, true
+}
+
+// serve is one lazy per-shell worker. A quick Git check returns a prompt and a
+// done record immediately; a slow check returns the shell-provided cache at
+// 250 ms, remains alive just long enough to publish the result, then reports
+// done. Until the shell closes the pipes, a raced next prompt can reuse it.
+func serve(in io.Reader, output io.Writer, hardLimit time.Duration, runner gitstatus.Runner) error {
 	requests := make(chan protocol.ShellRequest)
 	decodeErr := make(chan error, 1)
 	go func() {
-		decoder := json.NewDecoder(os.Stdin)
+		decoder := json.NewDecoder(in)
 		for {
 			var request protocol.ShellRequest
 			if err := decoder.Decode(&request); err != nil {
@@ -298,21 +110,21 @@ func runServe() error {
 		}
 	}()
 
-	git, _ := connectGit()
-	defer func() {
-		if git != nil {
-			_ = git.conn.Close()
-		}
-	}()
+	manager := gitstatus.NewManager(hardLimit, runner)
+	defer manager.Close()
+	updates, unsubscribe := manager.Subscribe()
+	defer unsubscribe()
 	renderer := prompt.NewRenderer()
 	base := prompt.DefaultContext()
-	out := bufio.NewWriter(os.Stdout)
+	out := bufio.NewWriter(output)
 	defer out.Flush()
 
 	var current *protocol.ShellRequest
+	var currentRepo string
 	var currentGit *gitstatus.Status
-	lastPrimary, lastRight, lastTransient := "", "", ""
-	emit := func(force bool) error {
+	var doneSent bool
+
+	emit := func(done bool) error {
 		if current == nil {
 			return nil
 		}
@@ -321,32 +133,25 @@ func runServe() error {
 		ctx.Status = current.Status
 		ctx.DurationMS = current.DurationMS
 		ctx.Git = currentGit
-		primary := renderer.Primary(ctx)
-		right := renderer.Right(ctx)
-		transient := renderer.Transient(ctx)
-		if force || right != lastRight {
-			writeRecord(out, current.ID, protocol.RecordRight, right)
+		if currentGit != nil && currentRepo != "" {
+			writeRecord(out, current.ID, protocol.RecordCache, encodeGitCache(currentRepo, *currentGit))
 		}
-		if force || primary != lastPrimary {
-			writeRecord(out, current.ID, protocol.RecordPrimary, primary)
+		writeRecord(out, current.ID, protocol.RecordRight, renderer.Right(ctx))
+		writeRecord(out, current.ID, protocol.RecordTransient, renderer.Transient(ctx))
+		writeRecord(out, current.ID, protocol.RecordPrimary, renderer.Primary(ctx))
+		if done {
+			writeRecord(out, current.ID, protocol.RecordDone, "")
+			doneSent = true
 		}
-		if force || transient != lastTransient {
-			writeRecord(out, current.ID, protocol.RecordTransient, transient)
-		}
-		lastPrimary, lastRight, lastTransient = primary, right, transient
 		return out.Flush()
 	}
 
 	for {
-		var gitResponses <-chan protocol.GitResponse
-		if git != nil {
-			gitResponses = git.responses
-		}
 		select {
 		case request, ok := <-requests:
 			if !ok {
 				err := <-decodeErr
-				if errors.Is(err, io.EOF) {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) {
 					return nil
 				}
 				return err
@@ -357,36 +162,24 @@ func runServe() error {
 			if request.Command != "render" {
 				continue
 			}
+
 			current = &request
+			doneSent = false
+			repo, cached, hasCache, job, started := manager.Request(request.CWD)
+			currentRepo = repo
 			currentGit = nil
-			if git == nil {
-				git, _ = connectGit()
+			if hasCache {
+				copy := cached
+				currentGit = &copy
+			} else if cachedFromShell, ok := decodeGitCache(request.GitCache, repo); ok {
+				currentGit = cachedFromShell
 			}
-			if git != nil {
-				if err := git.encoder.Encode(protocol.GitRequest{Type: "watch", Generation: request.ID, CWD: request.CWD}); err != nil {
-					_ = git.conn.Close()
-					git = nil
-				}
-			}
-			gotInitial := false
-			if git != nil {
-				timer := time.NewTimer(300 * time.Millisecond)
-				for !gotInitial {
-					select {
-					case response, ok := <-git.responses:
-						if !ok {
-							_ = git.conn.Close()
-							git = nil
-							gotInitial = true
-							break
-						}
-						if response.Generation == request.ID {
-							currentGit = response.Status
-							gotInitial = true
-						}
-					case <-timer.C:
-						gotInitial = true
-					}
+
+			if started {
+				timer := time.NewTimer(gitWaitLimit)
+				select {
+				case <-job.Done():
+				case <-timer.C:
 				}
 				if !timer.Stop() {
 					select {
@@ -394,20 +187,51 @@ func runServe() error {
 					default:
 					}
 				}
+				// Recheck regardless of which side won the select; completion and
+				// the 250 ms timer can become ready almost simultaneously.
+				if fresh, ok := manager.Cached(repo); ok {
+					copy := fresh
+					currentGit = &copy
+				}
 			}
-			if err := emit(true); err != nil {
+			if err := emit(manager.Idle()); err != nil {
 				return err
 			}
-		case response, ok := <-gitResponses:
-			if !ok {
-				_ = git.conn.Close()
-				git = nil
+
+		case update := <-updates:
+			if current == nil {
 				continue
 			}
-			if current != nil && response.Generation == current.ID {
-				currentGit = response.Status
-				if err := emit(false); err != nil {
+			if doneSent && manager.Idle() {
+				// The foreground wait already observed and rendered this
+				// completion; discard its subsequently queued notification.
+				continue
+			}
+			if update.Repo == currentRepo {
+				if update.Success {
+					copy := update.Status
+					currentGit = &copy
+				}
+				if err := emit(manager.Idle()); err != nil {
 					return err
+				}
+			} else if manager.Idle() {
+				// The user left the slow repository while its check was running.
+				// A coalesced current-repository check may already have finished
+				// before this older notification was consumed; render its cache
+				// before retiring rather than dropping that newer result.
+				if fresh, ok := manager.Cached(currentRepo); ok && currentRepo != "" {
+					copy := fresh
+					currentGit = &copy
+					if err := emit(true); err != nil {
+						return err
+					}
+				} else {
+					writeRecord(out, current.ID, protocol.RecordDone, "")
+					doneSent = true
+					if err := out.Flush(); err != nil {
+						return err
+					}
 				}
 			}
 		}
