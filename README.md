@@ -103,29 +103,3 @@ source /home/sean/aix/jafoprompt/shell/jafoprompt.zsh
 
 A Nerd Font must be selected in the terminal for the pill caps and Git branch
 glyph to display correctly.
-
-### Exercising the slow-Git path
-
-An isolated wrapper can delay Git without changing the system installation:
-
-```zsh
-nix build
-slow_root=$(mktemp -d)
-real_git=$(command -v git)
-mkdir -p "$slow_root/bin"
-cat >"$slow_root/bin/git" <<EOF
-#!/bin/sh
-sleep 5
-exec "$real_git" "\$@"
-EOF
-chmod +x "$slow_root/bin/git"
-
-env PATH="$slow_root/bin:$PATH" \
-  JAFOPROMPT_BIN="$PWD/result/bin/jafoprompt" \
-  zsh -df
-```
-
-Source `shell/jafoprompt.zsh` inside that Zsh. The first Git result arrives
-after five seconds. On later prompts, cached state appears at 250 ms and is
-replaced after five seconds. `touch .jfp-slow-test` and then remove it to make
-the delayed dirty-state redraw obvious. After exiting, remove `$slow_root`.
