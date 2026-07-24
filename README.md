@@ -1,0 +1,103 @@
+# jafoprompt
+
+`jafoprompt` is a deliberately non-configurable Zsh prompt built to reproduce
+Sean's existing oh-my-posh experience without carrying a general theme engine.
+
+It provides:
+
+- a two-line live prompt with a powerlevel-style path shortened to 40 columns;
+- a one-line transient prompt in terminal scrollback after a command is accepted;
+- cyan input pills for success and red pills for failure or root;
+- a native Zsh right prompt containing non-zero status plus `user@host` (and
+  therefore disappearing automatically before it would collide with input);
+- Git branch, dirty state, and local upstream ahead/behind counts using Nerd
+  Font glyphs;
+- rounded command duration after five seconds (`6s`, `5m6s`, and so on); and
+- OSC 133 marks for WezTerm semantic command selection.
+
+The colors and glyphs intentionally match `/etc/nixos/oh-my-posh.json` as it
+existed when this project was created.
+
+## Git latency model
+
+All shells connect to one per-user daemon over a mode-0600 Unix socket. The
+daemon permits exactly one `git status` child process at a time; requests for
+other repositories are de-duplicated and queued.
+
+For each prompt, the renderer first requests current Git state:
+
+1. If Git returns within 250 ms, the initial prompt contains the fresh state.
+2. At 250 ms, the prompt is displayed using the last cached state (or no Git
+   pill if that repository has never completed a check).
+3. The original check continues in the background. When it completes, the
+   daemon notifies the active ZLE and the prompt is redrawn in place.
+4. A 30-second hard ceiling kills a genuinely stuck Git process group and lets
+   the next queued repository proceed.
+
+The cache is also saved under `$XDG_CACHE_HOME/jafoprompt`, so the most recent
+state survives daemon and login restarts. No network fetch is performed;
+ahead/behind is calculated against the locally recorded upstream ref, just as
+`git status --branch` reports it.
+
+## Nix flake and Home Manager
+
+Add the local checkout as an input to `/etc/nixos/flake.nix` while developing:
+
+```nix
+inputs.jafoprompt = {
+  url = "path:/home/sean/aix/jafoprompt";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+Include `jafoprompt` in the flake's `outputs` arguments, then import its Home
+Manager module for each account that should use the Zsh prompt:
+
+```nix
+imports = [
+  jafoprompt.homeManagerModules.default
+  ./common-home.nix
+  # ...
+];
+
+programs.jafoprompt.enable = true;
+```
+
+The module installs the package, sources its Zsh integration, and starts the
+shared Git worker as a systemd user service. The shell can also auto-start the
+daemon, so `programs.jafoprompt.enableDaemon = false` is supported for systems
+without a user systemd session.
+
+When replacing the current setup, remove the Zsh `oh-my-posh init` expression
+and the adjacent `_osc133_preexec`/`_osc133_precmd` block from
+`common-home.nix`; jafoprompt supplies both the prompt and the OSC 133 marks.
+The existing oh-my-posh Bash setup can remain unchanged.
+
+For system-wide installation without Home Manager, import
+`jafoprompt.nixosModules.default`, set `programs.jafoprompt.enable = true`, and
+source `share/zsh/jafoprompt/jafoprompt.zsh` from the desired Zsh configuration.
+
+## Development
+
+The project has no third-party Go dependencies:
+
+```console
+go test ./...
+go build ./cmd/jafoprompt
+```
+
+To try the working tree in a fresh interactive Zsh without rebuilding Nix:
+
+```console
+go build -o ./jafoprompt ./cmd/jafoprompt
+JAFOPROMPT_BIN=$PWD/jafoprompt zsh -f
+```
+
+Then, inside that Zsh:
+
+```zsh
+source /home/sean/aix/jafoprompt/shell/jafoprompt.zsh
+```
+
+A Nerd Font must be selected in the terminal for the pill caps and Git branch
+glyph to display correctly.
